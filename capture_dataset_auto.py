@@ -8,7 +8,12 @@ import numpy as np
 IMG_SIZE = (64, 64)
 
 # Путь к шрифту для русского текста
-FONT_PATH = "/System/Library/Fonts/Supplemental/Arial Unicode.ttf"
+FONT_CANDIDATES = [
+    "C:/Windows/Fonts/arial.ttf",
+    "/System/Library/Fonts/Supplemental/Arial Unicode.ttf",
+    "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+]
+FONT_PATH = next((path for path in FONT_CANDIDATES if os.path.exists(path)), None)
 
 # Маппинг русских букв в латиницу (для имён папок)
 RUS_TO_LATIN = {
@@ -29,6 +34,8 @@ def draw_text_pillow(frame_bgr, text, pos, font_size, color_bgr):
     draw = ImageDraw.Draw(img_pil)
 
     try:
+        if FONT_PATH is None:
+            raise IOError("Font file not found")
         font = ImageFont.truetype(FONT_PATH, font_size)
     except IOError:
         font = ImageFont.load_default()
@@ -49,6 +56,22 @@ def create_class_folder(base_dir, class_name):
     class_dir = os.path.join(base_dir, class_name)
     os.makedirs(class_dir, exist_ok=True)
     return class_dir
+
+
+def normalize_landmarks(landmarks):
+    """Нормализует landmarks относительно запястья и масштаба ладони."""
+    points = np.asarray(landmarks, dtype=np.float32)
+    if points.shape != (21, 3):
+        raise ValueError("Ожидался массив landmarks формы (21, 3)")
+
+    normalized = points.copy()
+    normalized -= normalized[0]
+
+    scale = np.linalg.norm(normalized[9])
+    if scale > 1e-6:
+        normalized /= scale
+
+    return normalized.reshape(-1)
 
 
 def detect_hand_improved(frame):
@@ -191,7 +214,15 @@ class MediaPipeHandDetector:
         Детекция руки
         Возвращает (x, y, w, h) или None
         """
-        if self.detector is None:
+        detection = self.detect_with_landmarks(frame)
+        if detection is None:
+            return None
+
+        return detection["bbox"]
+
+    def detect_with_landmarks(self, frame):
+        """Возвращает bbox и landmarks первой обнаруженной руки."""
+        if self.detector is None or self.mp is None:
             return None
 
         try:
@@ -209,6 +240,10 @@ class MediaPipeHandDetector:
 
             # Получаем landmarks первой руки
             hand_landmarks = result.hand_landmarks[0]
+            landmarks_array = np.array(
+                [[lm.x, lm.y, lm.z] for lm in hand_landmarks],
+                dtype=np.float32
+            )
 
             # Вычисляем bounding box
             h, w = frame.shape[:2]
@@ -228,8 +263,11 @@ class MediaPipeHandDetector:
             x_max = min(w, x_max + padding)
             y_max = min(h, y_max + padding)
 
-            # Возвращаем в формате (x, y, w, h)
-            return (x_min, y_min, x_max - x_min, y_max - y_min)
+            return {
+                "bbox": (x_min, y_min, x_max - x_min, y_max - y_min),
+                "landmarks": landmarks_array,
+                "normalized": normalize_landmarks(landmarks_array)
+            }
 
         except Exception as e:
             return None
@@ -269,6 +307,7 @@ def main():
 
     # Инициализация детектора
     print("Инициализация детектора руки...")
+    detector = None
     try:
         detector = MediaPipeHandDetector()
         use_mediapipe = detector.detector is not None
@@ -305,7 +344,7 @@ def main():
         h, w, _ = frame.shape
 
         # Детекция руки
-        if use_mediapipe:
+        if use_mediapipe and detector is not None:
             hand_bbox = detector.detect(frame)
         else:
             hand_bbox = detect_hand_improved(frame)
@@ -313,11 +352,11 @@ def main():
         hand_detected = hand_bbox is not None
 
         # Если рука обнаружена, рисуем bbox
-        if hand_detected:
+        if hand_detected and hand_bbox is not None:
             x, y, w_box, h_box = hand_bbox
             cv2.rectangle(frame, (x, y), (x + w_box, y + h_box), (0, 255, 0), 3)
 
-            if use_mediapipe:
+            if use_mediapipe and detector is not None:
                 detector.draw_landmarks(frame, hand_bbox)
 
         # Черная полоса сверху
@@ -361,7 +400,7 @@ def main():
         key = cv2.waitKey(1) & 0xFF
 
         if key == ord(' '):  # ПРОБЕЛ - сохранить кадр
-            if hand_detected:
+            if hand_detected and hand_bbox is not None:
                 x, y, w_box, h_box = hand_bbox
 
                 # Вырезаем область руки

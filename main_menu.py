@@ -87,14 +87,17 @@ class MainMenu:
 
     def start_recognition(self):
         """Запустить распознавание жестов"""
-        if not os.path.exists("models/rsl_cnn.h5"):
+        if not os.path.exists("models/rsl_gru.h5") and not os.path.exists("models/rsl_cnn.h5"):
             messagebox.showerror("Ошибка", "Модель не найдена!\nСначала обучите модель.")
             return
 
-        self.root.destroy()
-        subprocess.run([sys.executable, "realtime_rsl.py"])
-        # После закрытия распознавания возвращаемся в меню
-        self.restart_main_menu()
+        self.root.withdraw()
+        try:
+            subprocess.run([sys.executable, "realtime_rsl.py"], check=True)
+        except subprocess.CalledProcessError as error:
+            messagebox.showerror("Ошибка", f"Не удалось запустить распознавание.\n\nКод возврата: {error.returncode}")
+        finally:
+            self.root.deiconify()
 
     def restart_main_menu(self):
         """Перезапуск главного меню"""
@@ -125,7 +128,7 @@ class TrainingMenu:
         # Инструкция
         instruction_label = tk.Label(
             root,
-            text="1. Введите букву и создайте датасет\n2. После сбора данных нажмите 'Обучить модель'",
+            text="1. Введите букву и запишите landmark-последовательности\n2. После сбора данных нажмите 'Обучить модель GRU'",
             font=("Arial", 10),
             fg="gray",
             justify=tk.LEFT
@@ -166,17 +169,16 @@ class TrainingMenu:
 
         tk.Radiobutton(
             type_frame,
-            text="Динамический жест (в разработке)",
+            text="Динамический жест",
             variable=self.gesture_type,
             value="dynamic",
-            font=("Arial", 11),
-            state=tk.DISABLED
+            font=("Arial", 11)
         ).pack(anchor=tk.W, pady=5)
 
         # Кнопка "Создать датасет"
         create_dataset_btn = tk.Button(
             root,
-            text="📷 Создать датасет",
+            text="📷 Записать последовательности",
             font=("Arial", 13),
             width=20,
             height=2,
@@ -189,7 +191,7 @@ class TrainingMenu:
         # Кнопка "Обучить модель"
         train_model_btn = tk.Button(
             root,
-            text="🚀 Обучить модель",
+            text="🚀 Обучить GRU-модель",
             font=("Arial", 13),
             width=20,
             height=2,
@@ -236,29 +238,24 @@ class TrainingMenu:
 
         gesture_type = self.gesture_type.get()
 
-        if gesture_type == "dynamic":
-            messagebox.showinfo("В разработке", "Динамические жесты пока не поддерживаются")
-            return
-
-        # Запуск capture_dataset с передачей буквы
         messagebox.showinfo("Информация",
-                            f"Будет создан датасет для буквы '{letter}'.\n\nНажмите ПРОБЕЛ для сохранения фото.\nНажмите Q для завершения.")
+                            f"Будет записан sequence-датасет для буквы '{letter}'.\n\nНажмите ПРОБЕЛ для записи последовательности.\nНажмите Q для завершения.")
 
         self.root.withdraw()  # Скрываем окно вместо destroy
-        subprocess.run([sys.executable, "capture_dataset_auto.py", letter])
+        subprocess.run([sys.executable, "capture_dataset_landmarks.py", letter, gesture_type])
 
         self.root.deiconify()  # Возвращаем окно
-        messagebox.showinfo("Готово", f"Датасет для буквы '{letter}' создан!")
+        messagebox.showinfo("Готово", f"Последовательности для буквы '{letter}' записаны!")
 
     def train_model(self):
         """Запуск обучения модели с отображением прогресса"""
         # Проверка наличия данных
-        if not os.path.exists("raw_dataset"):
+        if not os.path.exists("raw_dataset_landmarks"):
             messagebox.showerror("Ошибка", "Датасет не найден!\n\nСначала создайте датасет для хотя бы одной буквы.")
             return
 
         # Проверка, что есть хотя бы один класс
-        classes = [d for d in os.listdir("raw_dataset") if os.path.isdir(os.path.join("raw_dataset", d))]
+        classes = [d for d in os.listdir("raw_dataset_landmarks") if os.path.isdir(os.path.join("raw_dataset_landmarks", d))]
         if not classes:
             messagebox.showerror("Ошибка", "В датасете нет ни одного класса!\n\nСоздайте датасет для букв.")
             return
@@ -333,7 +330,7 @@ class TrainingMenu:
             self.update_progress(5, "Разделение данных...", "")
 
             result = subprocess.run(
-                [sys.executable, "split_dataset.py"],
+                [sys.executable, "split_landmark_dataset.py"],
                 check=True,
                 capture_output=True,
                 text=True
@@ -345,9 +342,9 @@ class TrainingMenu:
             self.update_progress(15, "Обучение модели...", "Загрузка данных")
 
             process = subprocess.Popen(
-                [sys.executable, "train_rsl_model_gui.py"],
+                [sys.executable, "train_rsl_sequence_model.py"],
                 stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,  # Добавлено для захвата ошибок
+                stderr=subprocess.STDOUT,
                 universal_newlines=True,
                 bufsize=1
             )
@@ -372,15 +369,13 @@ class TrainingMenu:
                     stderr_output.append(line)
                     print(f"ОШИБКА: {line}")
                 else:
-                    self.detail_label.config(text=line[:80])
-                    self.progress_window.update()
+                    self.update_detail(line[:80])
 
             # Ждём завершения процесса
-            stderr_text = process.stderr.read()
             process.wait()
 
             if process.returncode != 0:
-                error_msg = "\n".join(stderr_output) if stderr_output else stderr_text
+                error_msg = "\n".join(stderr_output)
                 raise Exception(f"Ошибка при обучении модели:\n{error_msg}")
 
             # Завершение
@@ -415,12 +410,19 @@ class TrainingMenu:
                 self.detail_label.config(text=detail[:80])
 
         self.root.after(0, update)
-        self.root.update()
+
+    def update_detail(self, detail):
+        """Безопасное обновление текста из фонового потока."""
+
+        def update():
+            self.detail_label.config(text=detail)
+
+        self.root.after(0, update)
 
     def finish_training(self):
         """Завершение обучения"""
         self.progress_window.destroy()
-        messagebox.showinfo("Успех", "Модель успешно обучена!\n\nТеперь вы можете использовать распознавание жестов.")
+        messagebox.showinfo("Успех", "GRU-модель успешно обучена!\n\nТеперь вы можете использовать распознавание статических и динамических жестов.")
 
     def show_error(self, message):
         """Показать ошибку"""

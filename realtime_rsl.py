@@ -4,13 +4,24 @@ from tensorflow.keras.models import load_model
 import json
 from PIL import Image, ImageDraw, ImageFont
 import os
+from collections import deque
+
+from sequence_model_utils import prepare_sequence_features
 
 # ============================================================================
 # КОНФИГУРАЦИЯ
 # ============================================================================
 MODEL_PATH = "models/rsl_cnn.h5"
 CLASS_INDICES_PATH = "models/class_indices.json"
-FONT_PATH = "/System/Library/Fonts/Supplemental/Arial Unicode.ttf"
+SEQUENCE_MODEL_PATH = "models/rsl_gru.h5"
+SEQUENCE_CLASS_INDICES_PATH = "models/class_indices_gru.json"
+SEQUENCE_CONFIG_PATH = "models/sequence_config.json"
+FONT_CANDIDATES = [
+    "C:/Windows/Fonts/arial.ttf",
+    "/System/Library/Fonts/Supplemental/Arial Unicode.ttf",
+    "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+]
+FONT_PATH = next((path for path in FONT_CANDIDATES if os.path.exists(path)), None)
 
 IMG_SIZE = (64, 64)
 SMOOTHING_FRAMES = 5  # Количество кадров для сглаживания
@@ -43,6 +54,8 @@ def draw_text_pillow(frame_bgr, text, pos, font_size, color_bgr):
     draw = ImageDraw.Draw(img_pil)
 
     try:
+        if FONT_PATH is None:
+            raise IOError("Font file not found")
         font = ImageFont.truetype(FONT_PATH, font_size)
     except IOError:
         font = ImageFont.load_default()
@@ -56,6 +69,18 @@ def draw_text_pillow(frame_bgr, text, pos, font_size, color_bgr):
     frame_rgb = np.array(img_pil)
     frame_bgr = cv2.cvtColor(frame_rgb, cv2.COLOR_RGB2BGR)
     return frame_bgr
+
+
+def normalize_landmarks(landmarks):
+    points = np.asarray(landmarks, dtype=np.float32)
+    normalized = points.copy()
+    normalized -= normalized[0]
+
+    scale = np.linalg.norm(normalized[9])
+    if scale > 1e-6:
+        normalized /= scale
+
+    return normalized.reshape(-1)
 
 
 # ============================================================================
@@ -183,12 +208,27 @@ class MediaPipeHandDetector:
 
         self._initialized = True
 
-    def detect(self, frame):
-        """Детекция с ленивой инициализацией"""
+    def ensure_ready(self):
+        """Гарантирует инициализацию детектора и сообщает его доступность."""
         if not self._initialized:
             self._lazy_init()
 
-        if self.detector is None:
+        return self.detector is not None and self.mp is not None
+
+    def detect(self, frame):
+        """Детекция с ленивой инициализацией"""
+        detection = self.detect_with_landmarks(frame)
+        if detection is None:
+            return None
+
+        return detection["bbox"]
+
+    def detect_with_landmarks(self, frame):
+        """Детекция bbox и landmarks с ленивой инициализацией."""
+        if not self._initialized:
+            self._lazy_init()
+
+        if self.detector is None or self.mp is None:
             return None
 
         try:
@@ -200,6 +240,10 @@ class MediaPipeHandDetector:
                 return None
 
             hand_landmarks = result.hand_landmarks[0]
+            landmarks_array = np.array(
+                [[lm.x, lm.y, lm.z] for lm in hand_landmarks],
+                dtype=np.float32
+            )
             h, w = frame.shape[:2]
 
             x_coords = [lm.x * w for lm in hand_landmarks]
@@ -216,7 +260,11 @@ class MediaPipeHandDetector:
             x_max = min(w, x_max + padding)
             y_max = min(h, y_max + padding)
 
-            return (x_min, y_min, x_max - x_min, y_max - y_min)
+            return {
+                "bbox": (x_min, y_min, x_max - x_min, y_max - y_min),
+                "landmarks": landmarks_array,
+                "normalized": normalize_landmarks(landmarks_array)
+            }
 
         except Exception as e:
             return None
@@ -263,7 +311,7 @@ class PredictionSmoother:
             class_confidences[class_name].append(conf)
 
         # Находим наиболее частый класс
-        most_common = max(class_counts, key=class_counts.get)
+        most_common = max(class_counts.items(), key=lambda item: item[1])[0]
         avg_confidence = np.mean(class_confidences[most_common])
 
         return most_common, avg_confidence
@@ -356,26 +404,30 @@ def main():
     cv2.resizeWindow(WINDOW_NAME, WINDOW_WIDTH, WINDOW_HEIGHT)
 
     print(f"✓ Размер окна: {WINDOW_WIDTH}x{WINDOW_HEIGHT}")
-    # ========================================================================
-    # СОЗДАНИЕ ОКНА ФИКСИРОВАННОГО РАЗМЕРА
-    # ========================================================================
-    cv2.namedWindow(WINDOW_NAME, cv2.WINDOW_NORMAL)  # Создаём окно с возможностью изменения размера
-    cv2.resizeWindow(WINDOW_NAME, 800, 600)  # Устанавливаем размер 800x600
 
     # ========================================================================
     # ЭТАП 2: ПРОВЕРКА МОДЕЛИ
     # ========================================================================
     print("\n[2/4] Проверка модели...")
 
-    if not os.path.exists(MODEL_PATH):
+    sequence_mode = (
+        os.path.exists(SEQUENCE_MODEL_PATH)
+        and os.path.exists(SEQUENCE_CLASS_INDICES_PATH)
+        and os.path.exists(SEQUENCE_CONFIG_PATH)
+    )
+
+    active_model_path = SEQUENCE_MODEL_PATH if sequence_mode else MODEL_PATH
+    active_indices_path = SEQUENCE_CLASS_INDICES_PATH if sequence_mode else CLASS_INDICES_PATH
+
+    if not os.path.exists(active_model_path):
         cap.release()
-        print(f"\n❌ ОШИБКА: Модель не найдена по пути {MODEL_PATH}")
+        print(f"\n❌ ОШИБКА: Модель не найдена по пути {active_model_path}")
         print("Пожалуйста, сначала обучите модель!")
         return
 
-    if not os.path.exists(CLASS_INDICES_PATH):
+    if not os.path.exists(active_indices_path):
         cap.release()
-        print(f"\n❌ ОШИБКА: Файл классов не найден: {CLASS_INDICES_PATH}")
+        print(f"\n❌ ОШИБКА: Файл классов не найден: {active_indices_path}")
         return
 
     print("✓ Файлы модели найдены")
@@ -416,16 +468,21 @@ def main():
     class_indices = None
     idx_to_class = None
     loading_error = None
+    sequence_config = None
 
     def load_model_thread():
-        nonlocal model, class_indices, idx_to_class, loading_error
+        nonlocal model, class_indices, idx_to_class, loading_error, sequence_config
         try:
             # Загрузка модели
-            model = load_model(MODEL_PATH)
+            model = load_model(active_model_path)
 
             # Загрузка классов
-            with open(CLASS_INDICES_PATH, "r", encoding="utf-8") as f:
+            with open(active_indices_path, "r", encoding="utf-8") as f:
                 class_indices = json.load(f)
+
+            if sequence_mode:
+                with open(SEQUENCE_CONFIG_PATH, "r", encoding="utf-8") as f:
+                    sequence_config = json.load(f)
 
             idx_to_class = {v: k for k, v in class_indices.items()}
 
@@ -455,8 +512,15 @@ def main():
         print("❌ Модель не загружена")
         return
 
+    if idx_to_class is None:
+        cap.release()
+        cv2.destroyAllWindows()
+        print("❌ Индексы классов не загружены")
+        return
+
     num_classes = len(idx_to_class)
-    print(f"✓ Модель загружена ({num_classes} классов)")
+    model_label = "GRU sequence" if sequence_mode else "CNN image"
+    print(f"✓ Модель загружена ({model_label}, {num_classes} классов)")
 
     # ========================================================================
     # ЭТАП 4: ИНИЦИАЛИЗАЦИЯ ДЕТЕКТОРА (ленивая)
@@ -464,6 +528,23 @@ def main():
     print("\n[4/4] Подготовка детектора руки...")
 
     detector = MediaPipeHandDetector()
+    force_skin_detector = False
+
+    if sequence_mode and not detector.ensure_ready():
+        if os.path.exists(MODEL_PATH) and os.path.exists(CLASS_INDICES_PATH):
+            print("⚠ MediaPipe недоступен, переключение на CNN fallback")
+            model = load_model(MODEL_PATH)
+            with open(CLASS_INDICES_PATH, "r", encoding="utf-8") as f:
+                class_indices = json.load(f)
+            idx_to_class = {v: k for k, v in class_indices.items()}
+            sequence_mode = False
+            sequence_config = None
+            force_skin_detector = True
+        else:
+            cap.release()
+            cv2.destroyAllWindows()
+            print("❌ GRU-модель найдена, но MediaPipe недоступен и CNN fallback отсутствует")
+            return
 
     print("✓ Детектор готов (MediaPipe загрузится при первом использовании)")
 
@@ -471,6 +552,8 @@ def main():
     # ИНИЦИАЛИЗАЦИЯ ЗАВЕРШЕНА
     # ========================================================================
     smoother = PredictionSmoother(window_size=SMOOTHING_FRAMES)
+    landmark_buffer = deque(maxlen=(sequence_config or {}).get("sequence_length", 30))
+    include_velocity = bool((sequence_config or {}).get("include_velocity", False))
 
     print("\n" + "=" * 70)
     print("✓ СИСТЕМА ГОТОВА К РАБОТЕ")
@@ -478,14 +561,15 @@ def main():
     print("\nУправление:")
     print("  Q - выход")
     print("  R - сброс сглаживания")
-    print("  M - переключить детектор (MediaPipe ↔ цвет кожи)")
+    if not sequence_mode:
+        print("  M - переключить детектор (MediaPipe ↔ цвет кожи)")
     print("\n" + "=" * 70 + "\n")
 
     # ========================================================================
     # ОСНОВНОЙ ЦИКЛ РАСПОЗНАВАНИЯ
     # ========================================================================
     frame_count = 0
-    use_mediapipe = True
+    use_mediapipe = not force_skin_detector
 
     while True:
         ret, frame = cap.read()
@@ -500,8 +584,12 @@ def main():
         # ====================================================================
         # ДЕТЕКЦИЯ РУКИ
         # ====================================================================
-        if use_mediapipe:
-            hand_bbox = detector.detect(frame)
+        detection = detector.detect_with_landmarks(frame) if use_mediapipe else None
+
+        if sequence_mode:
+            hand_bbox = detection["bbox"] if detection else None
+        elif use_mediapipe:
+            hand_bbox = detection["bbox"] if detection else None
         else:
             hand_bbox = detect_hand_improved(frame)
 
@@ -515,29 +603,49 @@ def main():
         # ====================================================================
         # РАСПОЗНАВАНИЕ ЖЕСТА
         # ====================================================================
-        if hand_detected:
+        if hand_detected and hand_bbox is not None:
             x, y, w_box, h_box = hand_bbox
-            roi = frame[y:y + h_box, x:x + w_box]
 
-            if roi.size > 0:
+            if sequence_mode:
                 try:
-                    # Подготовка изображения
-                    roi_resized = cv2.resize(roi, IMG_SIZE)
-                    roi_normalized = roi_resized.astype('float32') / 255.0
-                    roi_input = np.expand_dims(roi_normalized, axis=0)
+                    if detection is not None:
+                        landmark_buffer.append(detection["normalized"])
 
-                    # Предсказание
-                    predictions = model.predict(roi_input, verbose=0)
-                    class_idx = np.argmax(predictions[0])
-                    confidence = float(predictions[0][class_idx])
-                    predicted_class = idx_to_class[class_idx]
+                    if len(landmark_buffer) == landmark_buffer.maxlen:
+                        sequence = np.asarray(landmark_buffer, dtype=np.float32)
+                        features = prepare_sequence_features(sequence, include_velocity=include_velocity)
+                        predictions = model.predict(np.expand_dims(features, axis=0), verbose=0)
+                        class_idx = np.argmax(predictions[0])
+                        confidence = float(predictions[0][class_idx])
+                        predicted_class = idx_to_class[class_idx]
 
-                    # Добавляем в сглаживатель
-                    if confidence > 0.6:
-                        smoother.add_prediction(predicted_class, confidence)
+                        if confidence > 0.55:
+                            smoother.add_prediction(predicted_class, confidence)
 
                 except Exception as e:
                     print(f"Ошибка распознавания: {e}")
+            else:
+                roi = frame[y:y + h_box, x:x + w_box]
+
+                if roi.size > 0:
+                    try:
+                        # Подготовка изображения
+                        roi_resized = cv2.resize(roi, IMG_SIZE)
+                        roi_normalized = roi_resized.astype('float32') / 255.0
+                        roi_input = np.expand_dims(roi_normalized, axis=0)
+
+                        # Предсказание
+                        predictions = model.predict(roi_input, verbose=0)
+                        class_idx = np.argmax(predictions[0])
+                        confidence = float(predictions[0][class_idx])
+                        predicted_class = idx_to_class[class_idx]
+
+                        # Добавляем в сглаживатель
+                        if confidence > 0.6:
+                            smoother.add_prediction(predicted_class, confidence)
+
+                    except Exception as e:
+                        print(f"Ошибка распознавания: {e}")
 
             # Рисуем bbox
             cv2.rectangle(frame, (x, y), (x + w_box, y + h_box), (0, 255, 0), 3)
@@ -548,6 +656,8 @@ def main():
         else:
             # Если рука не обнаружена - сбрасываем
             smoother.reset()
+            if sequence_mode:
+                landmark_buffer.clear()
 
         # Получаем сглаженное предсказание
         smoothed_class, smoothed_conf = smoother.get_smoothed_prediction()
@@ -591,15 +701,20 @@ def main():
         # Чёрная полоса снизу
         cv2.rectangle(frame, (0, h - BOTTOM_PANEL_HEIGHT), (w, h), (0, 0, 0), -1)
 
-        help_text = "Q: выход | R: сброс | M: детектор"
+        help_text = "Q: выход | R: сброс" if sequence_mode else "Q: выход | R: сброс | M: детектор"
         frame = draw_text_pillow(frame, help_text, (20, h - BOTTOM_PANEL_HEIGHT + 10), FONT_SIZE_HELP, (200, 200, 200))
 
         # Режим детектора
         detector_mode = "MediaPipe" if use_mediapipe else "Цвет кожи"
-        mode_text = f"Режим: {detector_mode}"
+        model_mode = "GRU sequence" if sequence_mode else "CNN image"
+        mode_text = f"Режим: {detector_mode} | Модель: {model_mode}"
         mode_text_width = len(mode_text) * 10  # Приблизительная ширина
         frame = draw_text_pillow(frame, mode_text, (w - 250, h - BOTTOM_PANEL_HEIGHT + 10), FONT_SIZE_MODE,
                                  (150, 150, 150))
+
+        if sequence_mode:
+            buffer_text = f"Буфер: {len(landmark_buffer)}/{landmark_buffer.maxlen}"
+            frame = draw_text_pillow(frame, buffer_text, (w - 250, 20), FONT_SIZE_MODE, (180, 180, 180))
 
         # ====================================================================
         # ПОКАЗЫВАЕМ КАДР
@@ -616,11 +731,15 @@ def main():
             break
         elif key == ord('r'):
             smoother.reset()
+            landmark_buffer.clear()
             print("Сглаживание сброшено")
         elif key == ord('m'):
-            use_mediapipe = not use_mediapipe
-            mode = "MediaPipe" if use_mediapipe else "цвет кожи"
-            print(f"Переключено на детекцию по {mode}")
+            if sequence_mode:
+                print("Для GRU-модели доступен только MediaPipe detector")
+            else:
+                use_mediapipe = not use_mediapipe
+                mode = "MediaPipe" if use_mediapipe else "цвет кожи"
+                print(f"Переключено на детекцию по {mode}")
 
     # ========================================================================
     # ЗАВЕРШЕНИЕ

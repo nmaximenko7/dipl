@@ -2,3 +2,5 @@
 raw_dataset/
 recognized_texts/
 rsl_dataset/
+.venv/
+__pycache__/
